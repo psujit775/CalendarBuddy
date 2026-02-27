@@ -79,6 +79,14 @@ MEETING_DOMAINS_PRIORITY = [
     "bluejeans.com",
 ]
 
+# Property name prefixes icalBuddy may output (with or without "property name: " prefix)
+ATTENDEES_PREFIX = re.compile(r"^\s*attendees?\s*:\s*(.*)$", re.IGNORECASE)
+LOCATION_PREFIX = re.compile(r"^\s*location\s*:\s*(.*)$", re.IGNORECASE)
+NOTES_PREFIX = re.compile(r"^\s*notes?\s*:\s*(.*)$", re.IGNORECASE)
+# Line that looks like next property (word(s) followed by colon) so we can stop notes collection
+NEXT_PROPERTY_RE = re.compile(r"^\s*[a-z]+\s*:\s*", re.IGNORECASE)
+
+
 def extract_meeting_link_from_lines(lines):
     """
     Given list of text lines (notes/attendees block), return best meeting URL or None.
@@ -98,6 +106,57 @@ def extract_meeting_link_from_lines(lines):
             if domain in u.lower():
                 return u
     return urls[0]
+
+
+def extract_attendees_from_lines(lines):
+    """
+    Find the first line that looks like "attendees: ..." and return the value part as-is
+    (preserves original formatting: names, emails in parens, etc.).
+    """
+    for line in lines:
+        if not line:
+            continue
+        m = ATTENDEES_PREFIX.match(line)
+        if m:
+            return m.group(1).strip() or None
+    return None
+
+
+def extract_location_from_lines(lines):
+    """Find 'location: ...' and return the value as-is."""
+    for line in lines:
+        if not line:
+            continue
+        m = LOCATION_PREFIX.match(line)
+        if m:
+            return m.group(1).strip() or None
+    return None
+
+
+def extract_notes_from_lines(lines):
+    """
+    Find 'notes: ...' and return the value. If notes span multiple lines (no next property),
+    concatenate until we hit a line that looks like "key: value".
+    """
+    notes_parts = []
+    in_notes = False
+    for line in lines:
+        if not line:
+            if in_notes:
+                notes_parts.append("")
+            continue
+        m = NOTES_PREFIX.match(line)
+        if m:
+            in_notes = True
+            notes_parts.append(m.group(1).strip())
+            continue
+        if in_notes:
+            if NEXT_PROPERTY_RE.match(line):
+                break
+            notes_parts.append(line.strip())
+    if not notes_parts:
+        return None
+    return "\n".join(notes_parts).strip() or None
 
 def normalize_spaces(s: str) -> str:
     if s is None:
@@ -123,7 +182,8 @@ def run_icalbuddy(write_raw=False, lookback_days=0):
     start_str = start_date.strftime("%Y-%m-%d")
     end_str = today.strftime("%Y-%m-%d")
     
-    cmd = ["icalBuddy", "-nrd", "-df", "%Y-%m-%d", "-tf", "%I:%M %p", f"eventsFrom:{start_str}", f"to:{end_str}"]
+    # -na 500: include up to 500 attendees per event (keep output close to original)
+    cmd = ["icalBuddy", "-nrd", "-na", "500", "-df", "%Y-%m-%d", "-tf", "%I:%M %p", f"eventsFrom:{start_str}", f"to:{end_str}"]
     try:
         rc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
@@ -134,7 +194,7 @@ def run_icalbuddy(write_raw=False, lookback_days=0):
     used = f"eventsFrom:{start_str} to:{end_str}"
     if rc.returncode != 0 or not rc.stdout.strip():
         # fallback to today only if range fails
-        cmd2 = ["icalBuddy", "-nrd", "-df", "%Y-%m-%d", "-tf", "%I:%M %p", "eventsToday"]
+        cmd2 = ["icalBuddy", "-nrd", "-na", "500", "-df", "%Y-%m-%d", "-tf", "%I:%M %p", "eventsToday"]
         try:
             rc = subprocess.run(cmd2, capture_output=True, text=True, timeout=30)
         except subprocess.TimeoutExpired:
@@ -201,11 +261,11 @@ def to_iso_datetime_str(date_iso: str, hour: int, minute: int):
 
 def parse_events(lines):
     """
-    Parse icalBuddy lines into list of (title, start_time_iso, end_time_iso, meeting_link).
+    Parse icalBuddy lines into list of (title, start_time_iso, end_time_iso, meeting_link, attendees, location, notes).
     - For timed events: parse date and times to ISO datetimes YYYY-MM-DDThh:mm:ss
     - For all-day/multi-day: parse date range and create start_time = YYYY-MM-DDT00:00:00,
       end_time = YYYY-MM-DDT23:59:59 (so whole-day coverage)
-    - Collect subsequent non-title lines into a buffer to scan for meeting links.
+    - Collect subsequent non-title lines into a buffer to scan for meeting link, attendees, location, notes.
     """
     events = []
     cur_title = None
@@ -217,7 +277,10 @@ def parse_events(lines):
         nonlocal cur_title, cur_start, cur_end, buffer_lines
         if cur_title is not None:
             link = extract_meeting_link_from_lines(buffer_lines)
-            events.append((cur_title, cur_start, cur_end, link))
+            attendees = extract_attendees_from_lines(buffer_lines)
+            location = extract_location_from_lines(buffer_lines)
+            notes = extract_notes_from_lines(buffer_lines)
+            events.append((cur_title, cur_start, cur_end, link, attendees, location, notes))
         cur_title = None
         cur_start = None
         cur_end = None
@@ -321,9 +384,12 @@ def init_db(conn):
         first_seen TEXT,
         last_seen TEXT,
         meeting_link TEXT,
+        attendees TEXT,
+        location TEXT,
+        notes TEXT,
         deleted INTEGER DEFAULT 0
     )""")
-    # create changes table if not exists (store start_time/end_time)
+    # create changes table if not exists (store start_time/end_time and enrichments)
     c.execute("""
     CREATE TABLE IF NOT EXISTS changes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -333,7 +399,10 @@ def init_db(conn):
         title TEXT,
         start_time TEXT,
         end_time TEXT,
-        meeting_link TEXT
+        meeting_link TEXT,
+        attendees TEXT,
+        location TEXT,
+        notes TEXT
     )""")
     # Add indexes for better performance
     c.execute("CREATE INDEX IF NOT EXISTS idx_events_start_time ON events(start_time)")
@@ -345,9 +414,15 @@ def init_db(conn):
     ensure_column(conn, "events", "start_time")
     ensure_column(conn, "events", "end_time")
     ensure_column(conn, "events", "meeting_link")
+    ensure_column(conn, "events", "attendees")
+    ensure_column(conn, "events", "location")
+    ensure_column(conn, "events", "notes")
     ensure_column(conn, "changes", "start_time")
     ensure_column(conn, "changes", "end_time")
     ensure_column(conn, "changes", "meeting_link")
+    ensure_column(conn, "changes", "attendees")
+    ensure_column(conn, "changes", "location")
+    ensure_column(conn, "changes", "notes")
     conn.commit()
 
 def ensure_column(conn, table, column):
@@ -360,7 +435,9 @@ def ensure_column(conn, table, column):
 
 def load_db_map(conn):
     c = conn.cursor()
-    rows = c.execute("SELECT uid, title, start_time, end_time, first_seen, last_seen, deleted, meeting_link FROM events").fetchall()
+    rows = c.execute(
+        "SELECT uid, title, start_time, end_time, first_seen, last_seen, deleted, meeting_link, attendees, location, notes FROM events"
+    ).fetchall()
     return {
         r[0]: {
             "uid": r[0],
@@ -371,15 +448,18 @@ def load_db_map(conn):
             "last_seen": r[5],
             "deleted": r[6],
             "meeting_link": r[7] if len(r) > 7 else None,
+            "attendees": r[8] if len(r) > 8 else None,
+            "location": r[9] if len(r) > 9 else None,
+            "notes": r[10] if len(r) > 10 else None,
         }
         for r in rows
     }
 
-def record_change(conn, action, uid, title, start_time, end_time, meeting_link):
+def record_change(conn, action, uid, title, start_time, end_time, meeting_link, attendees=None, location=None, notes=None):
     ts = datetime.now().isoformat()
     conn.execute(
-        "INSERT INTO changes (ts, action, uid, title, start_time, end_time, meeting_link) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (ts, action, uid, title, start_time, end_time, meeting_link),
+        "INSERT INTO changes (ts, action, uid, title, start_time, end_time, meeting_link, attendees, location, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (ts, action, uid, title, start_time, end_time, meeting_link, attendees, location, notes),
     )
 
 def uid_for(title, start_time, end_time):
@@ -388,21 +468,24 @@ def uid_for(title, start_time, end_time):
 
 def process_and_sync(events, conn, dry_run=False, lookback_mode=False):
     """
-    events: list of (title, start_time_iso, end_time_iso, meeting_link)
+    events: list of (title, start_time_iso, end_time_iso, meeting_link, attendees, location, notes)
     lookback_mode: if True, don't mark events as removed (since we're not syncing all current events)
     """
     now = datetime.now().isoformat()
     db_map = load_db_map(conn)
     current_uids = set()
 
-    for title, s_iso, e_iso, mlink in events:
+    for title, s_iso, e_iso, mlink, attendees, location, notes in events:
         uid = uid_for(title, s_iso, e_iso)
         current_uids.add(uid)
         
         if uid in db_map:
-            # Event already exists, just update last_seen and ensure it's not deleted
+            # Event already exists, just update last_seen and ensure it's not deleted; refresh enrichments
             if not dry_run:
-                conn.execute("UPDATE events SET last_seen=?, deleted=0, meeting_link=? WHERE uid=?", (now, mlink, uid))
+                conn.execute(
+                    "UPDATE events SET last_seen=?, deleted=0, meeting_link=?, attendees=?, location=?, notes=? WHERE uid=?",
+                    (now, mlink, attendees, location, notes, uid),
+                )
         else:
             # New event - check for existing records with same title (active) -> treat as update if times differ
             existing_same_title = [r for r in db_map.values() if r["title"] == title and r["deleted"] == 0]
@@ -410,23 +493,23 @@ def process_and_sync(events, conn, dry_run=False, lookback_mode=False):
                 for old in existing_same_title:
                     if not dry_run:
                         conn.execute("UPDATE events SET deleted=1, last_seen=? WHERE uid=?", (now, old["uid"]))
-                        record_change(conn, "updated-old-marked-deleted", old["uid"], old["title"], old["start_time"], old["end_time"], old.get("meeting_link"))
+                        record_change(conn, "updated-old-marked-deleted", old["uid"], old["title"], old["start_time"], old["end_time"], old.get("meeting_link"), old.get("attendees"), old.get("location"), old.get("notes"))
                 
                 # Use INSERT OR REPLACE to handle potential constraint violations
                 if not dry_run:
                     conn.execute(
-                        "INSERT OR REPLACE INTO events (uid, title, start_time, end_time, first_seen, last_seen, deleted, meeting_link) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
-                        (uid, title, s_iso, e_iso, now, now, mlink),
+                        "INSERT OR REPLACE INTO events (uid, title, start_time, end_time, first_seen, last_seen, deleted, meeting_link, attendees, location, notes) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                        (uid, title, s_iso, e_iso, now, now, mlink, attendees, location, notes),
                     )
-                    record_change(conn, "added (updated)", uid, title, s_iso, e_iso, mlink)
+                    record_change(conn, "added (updated)", uid, title, s_iso, e_iso, mlink, attendees, location, notes)
             else:
                 # Completely new event - use INSERT OR REPLACE to be safe
                 if not dry_run:
                     conn.execute(
-                        "INSERT OR REPLACE INTO events (uid, title, start_time, end_time, first_seen, last_seen, deleted, meeting_link) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
-                        (uid, title, s_iso, e_iso, now, now, mlink),
+                        "INSERT OR REPLACE INTO events (uid, title, start_time, end_time, first_seen, last_seen, deleted, meeting_link, attendees, location, notes) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                        (uid, title, s_iso, e_iso, now, now, mlink, attendees, location, notes),
                     )
-                    record_change(conn, "added", uid, title, s_iso, e_iso, mlink)
+                    record_change(conn, "added", uid, title, s_iso, e_iso, mlink, attendees, location, notes)
 
     # Only mark events as removed if we're not in lookback mode
     # In lookback mode, we're syncing historical events, not current state
@@ -435,7 +518,7 @@ def process_and_sync(events, conn, dry_run=False, lookback_mode=False):
             if row["deleted"] == 0 and uid not in current_uids:
                 if not dry_run:
                     conn.execute("UPDATE events SET deleted=1, last_seen=? WHERE uid=?", (now, uid))
-                    record_change(conn, "removed", uid, row["title"], row["start_time"], row["end_time"], row.get("meeting_link"))
+                    record_change(conn, "removed", uid, row["title"], row["start_time"], row["end_time"], row.get("meeting_link"), row.get("attendees"), row.get("location"), row.get("notes"))
 
     if not dry_run:
         conn.commit()
@@ -480,7 +563,7 @@ def events_on_date_query(conn, target_date):
     c = conn.cursor()
     rows = c.execute(
         """
-        SELECT title, start_time, end_time, meeting_link
+        SELECT uid, title, start_time || '+05:30', end_time || '+05:30', meeting_link, attendees, location, notes
         FROM events
         WHERE deleted=0
           AND date(start_time) <= date(?)
@@ -500,7 +583,7 @@ def events_in_range_query(conn, from_date=None, to_date=None):
     if from_date and to_date:
         rows = c.execute(
             """
-            SELECT title, start_time, end_time, meeting_link
+            SELECT uid, title, start_time || '+05:30', end_time || '+05:30', meeting_link, attendees, location, notes
             FROM events
             WHERE deleted=0
               AND date(start_time) <= date(?)
@@ -513,7 +596,7 @@ def events_in_range_query(conn, from_date=None, to_date=None):
     elif from_date:
         rows = c.execute(
             """
-            SELECT title, start_time, end_time, meeting_link
+            SELECT uid, title, start_time || '+05:30', end_time || '+05:30', meeting_link, attendees, location, notes
             FROM events
             WHERE deleted=0
               AND date(end_time) >= date(?)
@@ -525,7 +608,7 @@ def events_in_range_query(conn, from_date=None, to_date=None):
     elif to_date:
         rows = c.execute(
             """
-            SELECT title, start_time, end_time, meeting_link
+            SELECT uid, title, start_time || '+05:30', end_time || '+05:30', meeting_link, attendees, location, notes
             FROM events
             WHERE deleted=0
               AND date(start_time) <= date(?)
@@ -536,23 +619,23 @@ def events_in_range_query(conn, from_date=None, to_date=None):
         return rows
     else:
         # no bounds -> return all active events
-        return c.execute("SELECT title, start_time, end_time, meeting_link FROM events WHERE deleted=0 ORDER BY start_time").fetchall()
+        return c.execute("SELECT uid, title, start_time || '+05:30', end_time || '+05:30', meeting_link, attendees, location, notes FROM events WHERE deleted=0 ORDER BY start_time").fetchall()
 
 def get_changes(conn, since_ts=None):
     c = conn.cursor()
     if since_ts:
-        rows = c.execute("SELECT ts, action, uid, title, start_time, end_time, meeting_link FROM changes WHERE ts >= ? ORDER BY ts", (since_ts,)).fetchall()
+        rows = c.execute("SELECT ts, action, uid, title, start_time, end_time, meeting_link, attendees, location, notes FROM changes WHERE ts >= ? ORDER BY ts", (since_ts,)).fetchall()
     else:
-        rows = c.execute("SELECT ts, action, uid, title, start_time, end_time, meeting_link FROM changes ORDER BY ts").fetchall()
+        rows = c.execute("SELECT ts, action, uid, title, start_time, end_time, meeting_link, attendees, location, notes FROM changes ORDER BY ts").fetchall()
     return rows
 
 def show_db(conn):
     c = conn.cursor()
     print("=== events ===")
-    for r in c.execute("SELECT uid, title, start_time, end_time, first_seen, last_seen, meeting_link, deleted FROM events ORDER BY first_seen"):
+    for r in c.execute("SELECT uid, title, start_time, end_time, first_seen, last_seen, meeting_link, attendees, location, notes, deleted FROM events ORDER BY first_seen"):
         print(r)
     print("\n=== changes (last 50) ===")
-    for r in c.execute("SELECT id, ts, action, uid, title, start_time, end_time, meeting_link FROM changes ORDER BY id DESC LIMIT 50"):
+    for r in c.execute("SELECT id, ts, action, uid, title, start_time, end_time, meeting_link, attendees, location, notes FROM changes ORDER BY id DESC LIMIT 50"):
         print(r)
 
 # CLI and main
@@ -658,7 +741,7 @@ CalendarBuddy v{VERSION} - https://github.com/yourusername/CalendarBuddy
                 # default: today's date
                 rows = events_on_date_query(conn, date.today().isoformat())
 
-            headers = ["title", "start_time", "end_time", "meeting_link"]
+            headers = ["uid", "title", "start_time", "end_time", "meeting_link", "attendees", "location", "notes"]
             if args.format == "table":
                 print_table(rows, headers)
             elif args.format == "json":
@@ -678,7 +761,7 @@ CalendarBuddy v{VERSION} - https://github.com/yourusername/CalendarBuddy
                     conn.close()
                     sys.exit(1)
             rows = get_changes(conn, since_ts)
-            headers = ["ts","action","uid","title","start_time","end_time","meeting_link"]
+            headers = ["ts", "action", "uid", "title", "start_time", "end_time", "meeting_link", "attendees", "location", "notes"]
             if args.format == "table":
                 print_table(rows, headers)
             elif args.format == "json":
